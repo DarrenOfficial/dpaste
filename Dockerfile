@@ -1,7 +1,8 @@
 # ---------------------------------------------------------------------------
 # Static files stage: compile the CSS and JS. Nothing of Node reaches runtime.
 # ---------------------------------------------------------------------------
-FROM node:24 AS staticfiles
+# Its output is the same for every platform, so it is not built under emulation.
+FROM --platform=$BUILDPLATFORM node:24 AS staticfiles
 
 ARG BUILD_EXTRAS=production
 
