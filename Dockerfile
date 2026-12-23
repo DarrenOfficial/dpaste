@@ -1,57 +1,70 @@
-FROM node:24 AS staticfiles
+# ---------------------------------------------------------------------------
+# Static files stage: compile the CSS and JS. Nothing of Node reaches runtime.
+# ---------------------------------------------------------------------------
+# Its output is the same for every platform, so it is not built under emulation.
+FROM --platform=$BUILDPLATFORM node:24 AS staticfiles
 
 ARG BUILD_EXTRAS=production
 
-RUN echo "\nℹ️  Building staticfiles with "${BUILD_EXTRAS}" dependencies.\n"
-
 WORKDIR /app
-
-# Install the JS dependencies
 COPY package.json package-lock.json Makefile ./
+RUN if [ "$BUILD_EXTRAS" = "dev" ]; then npm install --ignore-scripts; else npm ci --ignore-scripts; fi
 
-RUN if [ "$BUILD_EXTRAS" = "dev" ] ; then npm install --ignore-scripts ; else npm ci --ignore-scripts ; fi
+COPY client/ client/
+RUN mkdir -p dpaste/static && make css js
 
-# Copy the client/ directory and compile them. The Python application
-# doesn't need to exist yet.
-COPY client ./client
-
-RUN mkdir -p dpaste/static
-RUN make css
-RUN make js
-
-# ------------------------------------------------
-
-FROM python:3.14 AS build
+# ---------------------------------------------------------------------------
+# Build stage: resolve dependencies into an isolated virtualenv.
+# ---------------------------------------------------------------------------
+FROM dhi.io/python:3.14-dev AS build
 
 ARG BUILD_EXTRAS=production
 
-ENV PORT=8000
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PATH=/opt/venv/bin:$PATH
 
-RUN echo "\nℹ️  Building Django project with "${BUILD_EXTRAS}" dependencies.\n"
+# No pip in the virtualenv, it would only end up in the runtime image.
+RUN python -m venv --without-pip /opt/venv
 
 WORKDIR /app
-
-# Upgrade pip, the Image one is quite old.
-RUN pip install -U pip
-
-# Copy the dpaste staticfiles to this image
-COPY --from=staticfiles /app /app/
-
-# Copy only the files necessary to install the dpaste project as an editable
-# package. This improves caching.
 COPY pyproject.toml README.md LICENSE ./
 COPY dpaste/__init__.py dpaste/
-RUN pip install -e .[${BUILD_EXTRAS}]
+RUN pip --python /opt/venv/bin/python install -e ".[${BUILD_EXTRAS}]"
 
-# Copy the rest of the application code
+COPY --from=staticfiles /app/dpaste/static/ dpaste/static/
 COPY . .
+RUN PORT= python manage.py collectstatic --noinput \
+    && python -m compileall -q dpaste \
+    && mkdir -p /data
 
-# Collect all static files once.
-RUN ./manage.py collectstatic --noinput
+# ---------------------------------------------------------------------------
+# Runtime stage: distroless, non-root, no shell, no package manager.
+# ---------------------------------------------------------------------------
+FROM dhi.io/python:3.14 AS runtime
 
-# By default run it with pyuwsgi, which is a great production ready
-# server. For development, docker-compose will override it to use the
-# regular Django runserver.
-CMD ["/bin/sh", "-c", "./manage.py migrate --noinput && ./manage.py pyuwsgi --http=:${PORT} --logger file:/var/log/uwsgi.log"]
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PORT=8000 \
+    DATABASE_URL=sqlite:////data/dpaste.sqlite
 
-EXPOSE ${PORT}
+# uWSGI reads the Content-Type of static files from here, the DHI images lack it.
+COPY --from=staticfiles /etc/mime.types /etc/mime.types
+COPY --from=build /opt/venv /opt/venv
+COPY --from=build /app /app
+COPY --from=build --chown=65532:65532 /data /data
+
+WORKDIR /app
+USER 65532:65532
+EXPOSE 8000
+VOLUME ["/data"]
+
+# Exec-form check: the runtime image has no shell or curl. Any answer below 500 is healthy, as
+# Django answers 400 if ALLOWED_HOSTS is set without 127.0.0.1.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['PORT']), timeout=4); c.request('GET', '/'); sys.exit(c.getresponse().status >= 500)"]
+
+# Migrate, then replace this process with the web server.
+CMD ["python", "-c", "import os, subprocess; subprocess.run(['python', 'manage.py', 'migrate', '--noinput'], check=True); os.execlp('python', 'python', 'manage.py', 'pyuwsgi', '--http=:' + os.environ['PORT'])"]
