@@ -61,6 +61,35 @@ class AbuseFilterTestCase(TestCase):
         # Too short to be a hidden service
         self.assertIsNone(abuse.scan_text("http://abcdef.onion/"))
 
+    def test_internationalized_domain(self):
+        """
+        The blocklist stores the ASCII form of a domain, a snippet can link to
+        it in either form.
+        """
+        for domain in ("bücher.example", "пример.рф"):
+            BlockedDomain.objects.create(domain=domain)
+            ascii_domain = domain.encode("idna").decode("ascii")
+            for content in (
+                f"https://{domain}/foo",
+                f"see {domain.upper()}, please",
+                f"https://www.{domain}",
+                f"https://{ascii_domain}/foo",
+            ):
+                with self.subTest(content=content):
+                    match = abuse.scan_text(content)
+                    self.assertIsNotNone(match)
+                    self.assertEqual(match.domain, ascii_domain)
+
+    def test_ascii_domain_in_international_text(self):
+        BlockedDomain.objects.create(domain="badsite.example")
+        for content in (
+            "请访问badsite.example",
+            "siehe „badsite.example“, schön",
+        ):
+            with self.subTest(content=content):
+                self.assertIsNotNone(abuse.scan_text(content))
+        self.assertIsNone(abuse.scan_text("Übung macht den Meister. größe.wert = 1"))
+
     def test_pastebin(self):
         match = abuse.scan_text("more at https://pastebin.com/raw/abcd")
         self.assertEqual(match.reason, abuse.REASON_PASTEBIN)
