@@ -57,6 +57,15 @@ HOST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The same for internationalized hostnames. This is in addition to HOST_RE,
+# which finds an ASCII hostname even if there is no space in front of it, as
+# it is common in Chinese or Japanese.
+IDN_HOST_RE = re.compile(
+    r"(?<![\w.\-])"
+    r"((?:[^\W_](?:[\w\-]{0,61}[^\W_])?\.)+[^\W\d_][\w\-]{1,62})"
+    r"(?![\w\-])"
+)
+
 # example[.]com, example(dot)com, example{.}com
 DEFANGED_DOT_RE = re.compile(r"\s*[\[({]\s*(?:\.|dot)\s*[\])}]\s*", re.IGNORECASE)
 
@@ -136,9 +145,14 @@ def normalize_text(text):
 
 def extract_hosts(text):
     """
-    Set of all hostnames found in a text.
+    Set of all hostnames found in a text. Internationalized hostnames are
+    returned in their ASCII form, the same as they are stored in the blocklist.
     """
-    return {host.lower() for host in HOST_RE.findall(text)}
+    hosts = {host.lower() for host in HOST_RE.findall(text)}
+    if not text.isascii():
+        hosts.update(normalize_domain(host) for host in IDN_HOST_RE.findall(text))
+        hosts.discard("")
+    return hosts
 
 
 # -----------------------------------------------------------------------------
